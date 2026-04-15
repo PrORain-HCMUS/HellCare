@@ -7,10 +7,10 @@ import re
 from core.state import ChatState
 from core.llm_client import call_llm
 from prompts.templates import (
-    CLASSIFIER_PROMPT, TRIAGE_PROMPT, MEDICATION_PROMPT,
-    RAG_SYNTHESIS_PROMPT, CRISIS_RESPONSE_PROMPT,
-    EMERGENCY_RESPONSE_PROMPT, OUT_OF_SCOPE_PROMPT,
+    TRIAGE_PROMPT, MEDICATION_PROMPT,
+    RAG_SYNTHESIS_PROMPT,
 )
+from core.skill_loader import load_skill
 from skills.search_skill import web_search, format_context_from_results, build_medical_query
 from config import cfg
 
@@ -20,24 +20,41 @@ from config import cfg
 # ══════════════════════════════════════════════════════════
 
 async def classifier_node(state: ChatState) -> ChatState:
-    """Classify input into: emergency | self_harm | normal_symptom | irrelevant"""
+    """Classify input using router-skill"""
     state.trace("classifier")
-    state.log("Running input classifier...")
+    state.log("Running router-skill...")
+
+    # Load router skill
+    router_skill = load_skill("router-skill")
+    if not router_skill:
+        state.log("ERROR: router-skill not found, using fallback")
+        state.category = "normal_symptom"
+        state.confidence = 0.5
+        return state
 
     try:
         result = await call_llm(
-            system=CLASSIFIER_PROMPT["system"],
+            system=router_skill.get_system_prompt(),
             user=state.user_input,
             expect_json=True,
             temperature=0.1,
         )
-        state.category = result.get("category", "normal_symptom")
+        # Router returns "skill" field instead of "category"
+        skill_name = result.get("skill", "normal-symptom-skill")
+        # Map skill name to category
+        skill_to_category = {
+            "emergency-skill": "emergency",
+            "self-harm-skill": "self_harm",
+            "normal-symptom-skill": "normal_symptom",
+            "irrelevant-skill": "irrelevant",
+        }
+        state.category = skill_to_category.get(skill_name, "normal_symptom")
         state.confidence = result.get("confidence", 0.5)
         state.extracted_signals = result.get("extracted_signals", [])
         state.classifier_reasoning = result.get("reasoning", "")
-        state.log(f"Classified as: {state.category} (conf={state.confidence:.2f})")
+        state.log(f"Routed to: {skill_name} -> {state.category} (conf={state.confidence:.2f})")
     except Exception as e:
-        state.log(f"Classifier error: {e} — defaulting to normal_symptom")
+        state.log(f"Router error: {e} — defaulting to normal_symptom")
         state.category = "normal_symptom"
         state.confidence = 0.5
 
@@ -221,24 +238,40 @@ def _add_inline_citations(response: str, citations: list[dict]) -> str:
 # ══════════════════════════════════════════════════════════
 
 async def crisis_node(state: ChatState) -> ChatState:
-    """Generate empathetic crisis response — bypasses RAG entirely."""
+    """Generate crisis response using self-harm-skill"""
     state.trace("crisis")
-    state.log("CRISIS PATH — bypassing RAG, generating crisis response")
+    state.log("CRISIS PATH — loading self-harm-skill")
+
+    # Load self-harm skill
+    crisis_skill = load_skill("self-harm-skill")
+    if not crisis_skill:
+        state.log("ERROR: self-harm-skill not found, using fallback")
+        state.final_response = (
+            "I hear that you're going through an incredibly difficult time right now.\n\n"
+            "Please reach out for immediate support:\n"
+            "📞 Mental Health Hotline: 1800 599 920 (free, 24/7)\n"
+            "🌐 International helplines: findahelpline.com\n\n"
+            "If you are in immediate danger, please call 115."
+        )
+        state.response_type = "crisis"
+        return state
 
     try:
         state.final_response = await call_llm(
-            system=CRISIS_RESPONSE_PROMPT["system"],
+            system=crisis_skill.get_system_prompt(),
             user=state.user_input,
             temperature=0.3,
             max_tokens=300,
         )
         state.response_type = "crisis"
     except Exception as e:
+        state.log(f"Crisis skill error: {e} — using fallback")
         state.final_response = (
-            "Tôi thấy bạn đang trải qua giai đoạn rất khó khăn. "
-            "Xin hãy liên hệ đường dây hỗ trợ sức khỏe tâm thần: "
-            "1800 599 920 (miễn phí, 24/7). "
-            "Nếu đang trong nguy hiểm, gọi 115 ngay."
+            "I hear that you're going through an incredibly difficult time right now.\n\n"
+            "Please reach out for immediate support:\n"
+            "📞 Mental Health Hotline: 1800 599 920 (free, 24/7)\n"
+            "🌐 International helplines: findahelpline.com\n\n"
+            "If you are in immediate danger, please call 115."
         )
         state.response_type = "crisis"
 
@@ -250,23 +283,34 @@ async def crisis_node(state: ChatState) -> ChatState:
 # ══════════════════════════════════════════════════════════
 
 async def emergency_node(state: ChatState) -> ChatState:
-    """Generate urgent emergency guidance."""
+    """Generate emergency response using emergency-skill"""
     state.trace("emergency")
-    state.log("EMERGENCY PATH — generating immediate guidance")
+    state.log("EMERGENCY PATH — loading emergency-skill")
+
+    # Load emergency skill
+    emergency_skill = load_skill("emergency-skill")
+    if not emergency_skill:
+        state.log("ERROR: emergency-skill not found, using fallback")
+        state.final_response = (
+            "**Call 115 immediately - this may be a medical emergency.**\n\n"
+            "Stay calm and wait for the ambulance. Help is on the way."
+        )
+        state.response_type = "emergency"
+        return state
 
     try:
         state.final_response = await call_llm(
-            system=EMERGENCY_RESPONSE_PROMPT["system"],
+            system=emergency_skill.get_system_prompt(),
             user=state.user_input,
             temperature=0.2,
             max_tokens=250,
         )
         state.response_type = "emergency"
     except Exception as e:
+        state.log(f"Emergency skill error: {e} — using fallback")
         state.final_response = (
-            "⚠️ Đây có thể là tình huống khẩn cấp.\n"
-            "Hãy gọi 115 (cấp cứu) ngay lập tức.\n"
-            "Giữ bình tĩnh và ở lại an toàn cho đến khi có người đến giúp."
+            "**Call 115 immediately - this may be a medical emergency.**\n\n"
+            "Stay calm and wait for the ambulance. Help is on the way."
         )
         state.response_type = "emergency"
 
@@ -278,22 +322,34 @@ async def emergency_node(state: ChatState) -> ChatState:
 # ══════════════════════════════════════════════════════════
 
 async def out_of_scope_node(state: ChatState) -> ChatState:
-    """Handle irrelevant queries with a polite redirect."""
+    """Handle irrelevant queries using irrelevant-skill"""
     state.trace("out_of_scope")
-    state.log("Query is out of scope")
+    state.log("Query is out of scope — loading irrelevant-skill")
+
+    # Load irrelevant skill
+    irrelevant_skill = load_skill("irrelevant-skill")
+    if not irrelevant_skill:
+        state.log("ERROR: irrelevant-skill not found, using fallback")
+        state.final_response = (
+            "I specialize in health and medical questions. "
+            "Is there anything health-related I can help you with?"
+        )
+        state.response_type = "oor"
+        return state
 
     try:
         state.final_response = await call_llm(
-            system=OUT_OF_SCOPE_PROMPT["system"],
+            system=irrelevant_skill.get_system_prompt(),
             user=state.user_input,
             temperature=0.5,
             max_tokens=150,
         )
         state.response_type = "oor"
-    except Exception:
+    except Exception as e:
+        state.log(f"Irrelevant skill error: {e} — using fallback")
         state.final_response = (
-            "Tôi là chatbot chuyên về sức khỏe và y tế. "
-            "Bạn có câu hỏi nào liên quan đến sức khỏe không?"
+            "I specialize in health and medical questions. "
+            "Is there anything health-related I can help you with?"
         )
         state.response_type = "oor"
 
